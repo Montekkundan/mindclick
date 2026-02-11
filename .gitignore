@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# Local draft notes
+blog.md
+
+# Xcode user-local files
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+
+# Build artifacts
+DerivedData/
+build/

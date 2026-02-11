@@ -22,6 +22,15 @@ Open the Arduino IDE Serial Monitor **after uploading** the sketch. Set:
 - **Baud rate:** 115200
 - **Line ending:** Newline (required for `set ...` commands)
 
+Important: detection now starts **OFF by default** on boot/reset.  
+If you are using only Serial Monitor, run:
+- `enable on` to start detection
+- `enable off` to stop detection
+
+Why this matters: the firmware now defaults to OFF to avoid accidental triggers
+after plugging in USB. This makes behavior deterministic across Serial Monitor
+and the macOS app.
+
 Use the Serial Monitor to:
 - Trigger **debug actions** without UI hardware
 - Inspect **telemetry snapshots** for experiment notes
@@ -41,6 +50,53 @@ Type a single character and send it:
 - `v` — Toggle **CSV logging** (one line per segment, good for spreadsheets).
 - `k` — Toggle **blink→focus cooldown** (prevents immediate focus after blink).
 - `h` or `?` — Print help.
+
+## Serial Control Protocol (USB)
+You can control the Arduino at runtime via plain text commands (newline‑delimited).
+These are used by the macOS app and manual Serial Monitor workflows.
+
+### Core commands
+- `enable on` / `enable off` — Start/stop detection (OFF suppresses focus/blink outputs).
+- `get config` — Prints current runtime settings.
+- `trigger focus|double|triple` — Fire a test action without UI hardware.
+
+### Runtime tuning
+- `set beta=<float>`
+- `set beta_off=<float>`
+- `set blink_low=<float>`
+- `set blink_high=<float>`
+- `set focus_debounce=<ms>`
+- `set focus_min_on=<ms>`
+- `set focus_on_votes=<1..8>`
+- `set focus_off_votes=<1..8>`
+- `set blink_debounce=<ms>`
+- `set double_window=<ms>`
+- `set triple_window=<ms>`
+- `set smoothing=<float>`
+
+Focus precision note:
+- `beta` is the **enter-focus** threshold.
+- `beta_off` is the **exit-focus** threshold (hysteresis).
+- `focus_on_votes` / `focus_off_votes` require consecutive windows before state changes.
+- `focus_min_on` prevents immediate drop-out right after focus turns ON.
+- `focus_debounce` blocks rapid re-entry after focus turns OFF.
+
+These were added to fix the main issue: focus would drop and re-enter too quickly
+with noisy single-channel EEG windows.
+
+### Keybinds and mode
+- `set focus_key=<key_name>`
+- `set double_key=<key_name>`
+- `set triple_key=<key_name>`
+- `set focus_mode=tap|hold`
+
+Supported `key_name` values include:
+- Single characters: `w`, `a`, `1`, `/`, etc.
+- Named keys: `space`, `tab`, `return`, `enter`, `escape`, `delete`, `backspace`, `forwarddelete`
+- Arrow keys: `left`, `right`, `up`, `down`
+- Function keys: `f1` ... `f12`
+
+Note: All serial changes are **RAM‑only** and reset on unplug/reset.
 
 ## How to Check If Everything Is Working
 After upload, you should see:
@@ -95,6 +151,13 @@ Format (once per segment):
 Purpose: Quick health check of signal ranges over each segment.
 Toggle with `l`.
 
+### 3.1) Signal quality logs
+Format:
+- `[quality] score=<0..100> clip_pct=<...> eeg_span=<...> eog_span=<...> status=good|fair|poor`
+
+Purpose: Practical electrode/signal stability proxy (not true impedance).
+This helps detect unstable contact, clipping, or noisy ranges.
+
 ### 4) CSV logs
 Format (once per segment):
 - `ts_ms,beta,eeg_avg,eeg_min,eeg_max,eog_avg,eog_min,eog_max,clip_low,clip_high`
@@ -114,36 +177,39 @@ Purpose: Manual inspection points during calibration or demos.
 - **During experiments:** enable event logs for time‑stamped markers.
 - **While tuning thresholds:** use snapshots to check beta/envelope levels.
 
-## Web UI (Vite + React + Web Serial)
-This repo includes a local tuning UI at `ui/` built with Vite, React, Tailwind CSS, and shadcn/ui.
+## Runtime Control Surface
+This repo now uses:
+- **Arduino Serial Monitor** for manual debug and calibration
+- **macOS app** (`thought/`) for runtime control and tuning
 
-### Requirements
-- Chrome or Edge (Web Serial API).
-- Arduino connected via USB.
+All runtime changes sent over serial are **RAM-only** and reset on unplug/reset.
 
-### Run the UI
-```bash
-cd ui
-bun install
-bun dev
-```
+## macOS App
+The macOS app connects to the Arduino over USB serial and sends the same
+commands as the serial protocol. Only **one** client can connect at a time.
 
-Open the printed local URL in Chrome/Edge and click **Connect**.
+Use the app for:
+- Detection ON/OFF
+- Live focus and signal-quality view
+- Guided calibration
+- Global and per-app keybind overrides
 
-### What the UI Does
-- Streams live serial logs (events, telemetry, CSV lines).
-- Sends debug commands (`f`, `d`, `t`, `c`, etc.).
-- Provides sliders for thresholds and timing parameters.
+If the app shows "Operation not permitted" when connecting:
+- Turn **App Sandbox OFF** for the app target in Xcode (Signing & Capabilities),
+  or enable the appropriate USB/serial entitlement if you keep sandbox ON.
 
-### Important Note (RAM only)
-Parameter changes are sent over serial and are **RAM‑only**.  
-They reset when the Arduino is unplugged or reset.
+## Calibration Quality and Why It Exists
+You may see:
+- `[cal] quality=good` or `[cal] quality=poor`
 
-### Firmware Support (now enabled)
-The sketch now parses commands like:
-```
-set beta=12.5
-set blink_low=28
-```
-These updates take effect immediately in RAM. For manual Serial Monitor use,
-choose **Newline** as the line ending so `set ...` commands are applied.
+This quality score is about **focus-vs-relax separation during calibration**, not
+just electrode contact. A run can have good live signal quality but poor
+calibration quality if the focus phase is not sufficiently distinct from relax.
+
+The firmware now uses robust calibration safeguards:
+- artifact/outlier rejection during relax/focus sampling
+- sanity clamps to avoid unrealistic thresholds
+- automatic suggestion of both `beta` and `beta_off`
+
+If calibration quality is poor, re-run calibration with minimal eye/jaw movement
+during relax/focus phases.
