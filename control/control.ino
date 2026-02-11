@@ -35,25 +35,25 @@
 // ------------------------ Detection gates ----------------------
 // Focus trigger: lower = easier (earlier), higher = stricter (later).
 // Typical range: ~5–20. Too low -> false focus; too high -> missed focus.
-const float BETA_THRESHOLD = 10.0;
+float betaThreshold = 3.3;
 // Blink envelope window: widen or shift based on your EOG amplitude.
 // Typical range: ~15–80 depending on electrode contact and gain.
 // Lowering thresholds increases sensitivity (more blinks detected),
 // but can also admit muscle artifacts.
-const float BLINK_LOWER_THRESHOLD = 30.0;
-const float BLINK_UPPER_THRESHOLD = 50.0;
+float blinkLowerThreshold = 40.0;
+float blinkUpperThreshold = 55.0;
 
 // -------------------- Timing / debouncing ----------------------
 // Focus debounce: larger = fewer repeat triggers; smaller = more responsive.
 // Typical range: ~800–3000 ms depending on game/UI needs.
-const unsigned long FOCUS_DEBOUNCE_MS = 2000;
+unsigned long focusDebounceMs = 2000;
 // Blink debounce: larger = fewer double-counts; smaller = more sensitive.
 // Typical range: ~100–300 ms.
-const unsigned long BLINK_DEBOUNCE_MS = 200;
+unsigned long blinkDebounceMs = 200;
 // Double/triple blink windows: larger = more forgiving timing; smaller = stricter.
 // Typical range: ~300–900 ms.
-const unsigned long DOUBLE_BLINK_WINDOW_MS = 600;
-const unsigned long TRIPLE_BLINK_WINDOW_MS = 600;
+unsigned long doubleBlinkWindowMs = 600;
+unsigned long tripleBlinkWindowMs = 600;
 
 // ------------------------ EEG band edges -----------------------
 #define DELTA_LOW    0.5f
@@ -152,6 +152,9 @@ unsigned long segmentSamples = 0;
 unsigned long lastBlinkActionMs = 0;
 unsigned long lastEogSpikeMs = 0;
 
+// ------------------- Runtime-tunable params -------------------
+float smoothingFactor = SMOOTHING_FACTOR;
+
 // ========================== Filters ============================
 // Band-stop Butterworth (48-52 Hz), Fs=512 Hz, order=2 (biquad).
 float Notch(float input) {
@@ -226,12 +229,12 @@ BandpowerResults calculateBandpower(float *ps, float binRes, int halfSize) {
 }
 
 void smoothBandpower(const BandpowerResults *raw, BandpowerResults *s) {
-  s->delta = SMOOTHING_FACTOR * raw->delta + (1 - SMOOTHING_FACTOR) * s->delta;
-  s->theta = SMOOTHING_FACTOR * raw->theta + (1 - SMOOTHING_FACTOR) * s->theta;
-  s->alpha = SMOOTHING_FACTOR * raw->alpha + (1 - SMOOTHING_FACTOR) * s->alpha;
-  s->beta  = SMOOTHING_FACTOR * raw->beta  + (1 - SMOOTHING_FACTOR) * s->beta;
-  s->gamma = SMOOTHING_FACTOR * raw->gamma + (1 - SMOOTHING_FACTOR) * s->gamma;
-  s->total = SMOOTHING_FACTOR * raw->total + (1 - SMOOTHING_FACTOR) * s->total;
+  s->delta = smoothingFactor * raw->delta + (1 - smoothingFactor) * s->delta;
+  s->theta = smoothingFactor * raw->theta + (1 - smoothingFactor) * s->theta;
+  s->alpha = smoothingFactor * raw->alpha + (1 - smoothingFactor) * s->alpha;
+  s->beta  = smoothingFactor * raw->beta  + (1 - smoothingFactor) * s->beta;
+  s->gamma = smoothingFactor * raw->gamma + (1 - smoothingFactor) * s->gamma;
+  s->total = smoothingFactor * raw->total + (1 - smoothingFactor) * s->total;
 }
 
 // =========================== FFT ===============================
@@ -275,11 +278,14 @@ void logSessionHeader() {
   Serial.print("fw="); Serial.println(FW_VERSION);
   Serial.print("sample_rate="); Serial.println(SAMPLE_RATE);
   Serial.print("fft_size="); Serial.println(FFT_SIZE);
-  Serial.print("beta_threshold="); Serial.println(BETA_THRESHOLD);
-  Serial.print("blink_lower="); Serial.println(BLINK_LOWER_THRESHOLD);
-  Serial.print("blink_upper="); Serial.println(BLINK_UPPER_THRESHOLD);
-  Serial.print("focus_debounce_ms="); Serial.println(FOCUS_DEBOUNCE_MS);
-  Serial.print("blink_debounce_ms="); Serial.println(BLINK_DEBOUNCE_MS);
+  Serial.print("beta_threshold="); Serial.println(betaThreshold);
+  Serial.print("blink_lower="); Serial.println(blinkLowerThreshold);
+  Serial.print("blink_upper="); Serial.println(blinkUpperThreshold);
+  Serial.print("focus_debounce_ms="); Serial.println(focusDebounceMs);
+  Serial.print("blink_debounce_ms="); Serial.println(blinkDebounceMs);
+  Serial.print("double_window_ms="); Serial.println(doubleBlinkWindowMs);
+  Serial.print("triple_window_ms="); Serial.println(tripleBlinkWindowMs);
+  Serial.print("smoothing="); Serial.println(smoothingFactor);
   Serial.println("-------------------");
 }
 
@@ -372,6 +378,7 @@ void printDebugHelp() {
   Serial.println("  e = toggle event log");
   Serial.println("  v = toggle CSV logging");
   Serial.println("  k = toggle blink->focus cooldown");
+  Serial.println("  set <key>=<value> (beta, blink_low, blink_high, focus_debounce, blink_debounce, double_window, triple_window, smoothing)");
   Serial.println("  h/? = help");
 }
 
@@ -417,9 +424,16 @@ void updateCalibration() {
       Serial.println("[cal] complete");
       Serial.print("[cal] max_beta="); Serial.println(calMaxBeta);
       Serial.print("[cal] max_envelope="); Serial.println(calMaxEnvelope);
-      Serial.print("[cal] suggested_beta_threshold~"); Serial.println(calMaxBeta * 0.5f);
-      Serial.print("[cal] suggested_blink_lower~"); Serial.println(calMaxEnvelope * 0.8f);
-      Serial.print("[cal] suggested_blink_upper~"); Serial.println(calMaxEnvelope * 1.1f);
+      float suggestedBeta = calMaxBeta * 0.5f;
+      float suggestedBlinkLow = calMaxEnvelope * 0.8f;
+      float suggestedBlinkHigh = calMaxEnvelope * 1.1f;
+      Serial.print("[cal] suggested_beta_threshold~"); Serial.println(suggestedBeta);
+      Serial.print("[cal] suggested_blink_lower~"); Serial.println(suggestedBlinkLow);
+      Serial.print("[cal] suggested_blink_upper~"); Serial.println(suggestedBlinkHigh);
+      betaThreshold = suggestedBeta;
+      blinkLowerThreshold = suggestedBlinkLow;
+      blinkUpperThreshold = suggestedBlinkHigh;
+      Serial.println("[cal] applied suggested thresholds");
       logEvent("cal_done");
     }
   }
@@ -442,9 +456,75 @@ void logCsvRow() {
   Serial.println(segmentClipHigh);
 }
 
+void applySetCommand(const String &line) {
+  String trimmed = line;
+  trimmed.trim();
+  if (!trimmed.startsWith("set ")) return;
+
+  int eq = trimmed.indexOf('=');
+  if (eq < 0) return;
+
+  String key = trimmed.substring(4, eq);
+  String valueStr = trimmed.substring(eq + 1);
+  key.trim();
+  valueStr.trim();
+  if (key.length() == 0 || valueStr.length() == 0) return;
+
+  float value = valueStr.toFloat();
+  bool updated = true;
+
+  if (key == "beta") {
+    betaThreshold = value;
+  } else if (key == "blink_low") {
+    blinkLowerThreshold = value;
+  } else if (key == "blink_high") {
+    blinkUpperThreshold = value;
+  } else if (key == "focus_debounce") {
+    focusDebounceMs = (unsigned long) value;
+  } else if (key == "blink_debounce") {
+    blinkDebounceMs = (unsigned long) value;
+  } else if (key == "double_window") {
+    doubleBlinkWindowMs = (unsigned long) value;
+  } else if (key == "triple_window") {
+    tripleBlinkWindowMs = (unsigned long) value;
+  } else if (key == "smoothing") {
+    smoothingFactor = value;
+  } else {
+    updated = false;
+  }
+
+  if (updated) {
+    Serial.print("[set] ");
+    Serial.print(key);
+    Serial.print("=");
+    Serial.println(valueStr);
+  } else {
+    Serial.print("[set] unknown key: ");
+    Serial.println(key);
+  }
+}
+
 void handleSerialDebug() {
+  static String lineBuffer = "";
   while (Serial.available() > 0) {
     char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (lineBuffer.length() > 0) {
+        applySetCommand(lineBuffer);
+        lineBuffer = "";
+      }
+      continue;
+    }
+    if (c == 's' && Serial.available() > 0 && Serial.peek() == 'e') {
+      lineBuffer += c;
+      continue;
+    }
+    if (lineBuffer.length() > 0 || (c != 'f' && c != 'x' && c != 'd' && c != 't' && c != 'c' && c != 's' && c != 'l' && c != 'e' && c != 'v' && c != 'k' && c != 'h' && c != '?')) {
+      if (lineBuffer.length() < 80) {
+        lineBuffer += c;
+      }
+      continue;
+    }
     if (c == 'f') {
       debugForceFocus = !debugForceFocus;
       Serial.print("Forced focus: ");
@@ -631,8 +711,8 @@ void loop() {
   } else {
     if (debugBlinkCooldown && (nowMs - lastBlinkActionMs) < BLINK_COOLDOWN_MS) {
       setFocusState(false);
-    } else if (betaPercent > BETA_THRESHOLD) {
-      if (!focusKeyPressed && (nowMs - lastFocusTime) >= FOCUS_DEBOUNCE_MS) {
+    } else if (betaPercent > betaThreshold) {
+      if (!focusKeyPressed && (nowMs - lastFocusTime) >= focusDebounceMs) {
         lastFocusTime = nowMs;
         setFocusState(true);
       }
@@ -643,19 +723,19 @@ void loop() {
 
   // ---- Blink detection ----
   if (!calibrationActive &&
-      eogEnvelope > BLINK_LOWER_THRESHOLD &&
-      eogEnvelope < BLINK_UPPER_THRESHOLD &&
-      (nowMs - lastBlinkTime) >= BLINK_DEBOUNCE_MS) {
+      eogEnvelope > blinkLowerThreshold &&
+      eogEnvelope < blinkUpperThreshold &&
+      (nowMs - lastBlinkTime) >= blinkDebounceMs) {
 
     lastBlinkTime = nowMs;
 
     if (blinkCount == 0) {
       firstBlinkTime = nowMs;
       blinkCount = 1;
-    } else if (blinkCount == 1 && (nowMs - firstBlinkTime) <= DOUBLE_BLINK_WINDOW_MS) {
+    } else if (blinkCount == 1 && (nowMs - firstBlinkTime) <= doubleBlinkWindowMs) {
       secondBlinkTime = nowMs;
       blinkCount = 2;
-    } else if (blinkCount == 2 && (nowMs - secondBlinkTime) <= TRIPLE_BLINK_WINDOW_MS) {
+    } else if (blinkCount == 2 && (nowMs - secondBlinkTime) <= tripleBlinkWindowMs) {
       triggerTripleBlinkAction();
       blinkCount = 0;
     } else {
@@ -665,16 +745,16 @@ void loop() {
   }
 
   if (!calibrationActive &&
-      blinkCount == 2 && (nowMs - secondBlinkTime) > TRIPLE_BLINK_WINDOW_MS) {
+      blinkCount == 2 && (nowMs - secondBlinkTime) > tripleBlinkWindowMs) {
     triggerDoubleBlinkAction();
     blinkCount = 0;
   }
 
-  if (blinkCount == 1 && (nowMs - firstBlinkTime) > DOUBLE_BLINK_WINDOW_MS) {
+  if (blinkCount == 1 && (nowMs - firstBlinkTime) > doubleBlinkWindowMs) {
     blinkCount = 0;
   }
 
-  if (eogEnvelope >= BLINK_UPPER_THRESHOLD &&
+  if (eogEnvelope >= blinkUpperThreshold &&
       (nowMs - lastEogSpikeMs) >= EOG_SPIKE_LOG_DEBOUNCE_MS) {
     lastEogSpikeMs = nowMs;
     if (debugEventLog) {
