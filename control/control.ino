@@ -11,9 +11,19 @@
 */
 
 // ------------------------- Key mapping -------------------------
-#define KEY_FOCUS         'w'
-#define KEY_DOUBLE_BLINK  'a'
-#define KEY_TRIPLE_BLINK  'f'
+String focusKey = "w";
+String doubleBlinkKey = "a";
+String tripleBlinkKey = "f";
+bool focusHoldMode = false; // false = tap, true = hold
+bool focusUseText = false;
+bool doubleUseText = false;
+bool tripleUseText = false;
+String focusText = "";
+String doubleBlinkText = "";
+String tripleBlinkText = "";
+String focusMods = "";
+String doubleBlinkMods = "";
+String tripleBlinkMods = "";
 
 // ---------------------- System configuration -------------------
 #define SAMPLE_RATE       512
@@ -36,6 +46,7 @@
 // Focus trigger: lower = easier (earlier), higher = stricter (later).
 // Typical range: ~5–20. Too low -> false focus; too high -> missed focus.
 float betaThreshold = 3.3;
+float betaThresholdOff = 2.7;
 // Blink envelope window: widen or shift based on your EOG amplitude.
 // Typical range: ~15–80 depending on electrode contact and gain.
 // Lowering thresholds increases sensitivity (more blinks detected),
@@ -47,6 +58,7 @@ float blinkUpperThreshold = 55.0;
 // Focus debounce: larger = fewer repeat triggers; smaller = more responsive.
 // Typical range: ~800–3000 ms depending on game/UI needs.
 unsigned long focusDebounceMs = 2000;
+unsigned long focusMinOnMs = 700;
 // Blink debounce: larger = fewer double-counts; smaller = more sensitive.
 // Typical range: ~100–300 ms.
 unsigned long blinkDebounceMs = 200;
@@ -77,6 +89,7 @@ unsigned long tripleBlinkWindowMs = 600;
 #define BLINK_COOLDOWN_MS 150
 #define EOG_SPIKE_LOG_DEBOUNCE_MS 200
 #define FOCUS_TAP_DELAY_MS 50
+#define QUALITY_EMA_ALPHA 0.18f
 
 // Calibration phases (seconds); used only when invoked via Serial.
 #define CAL_RELAX_SEC 5
@@ -105,6 +118,12 @@ float eogMin = 0, eogMax = 0;
 unsigned long lastFocusTime = 0;
 bool focusKeyPressed = false;
 float betaPercent = 0;
+uint8_t focusOnVotes = 0;
+uint8_t focusOffVotes = 0;
+uint8_t focusOnVotesRequired = 3;
+uint8_t focusOffVotesRequired = 3;
+unsigned long focusStateChangedMs = 0;
+unsigned long focusBlockedUntilMs = 0;
 
 // ----------------------- Blink state ---------------------------
 unsigned long lastBlinkTime = 0;
@@ -136,12 +155,23 @@ bool debugTelemetry = false;
 bool debugEventLog = true;
 bool debugCsvLog = false;
 bool debugBlinkCooldown = false;
+bool detectionEnabled = false;
 
 // ----------------------- Calibration ---------------------------
 bool calibrationActive = false;
 unsigned long calPhaseStartMs = 0;
 float calMaxBeta = 0;
 float calMaxEnvelope = 0;
+float calRelaxBetaSum = 0;
+float calRelaxBetaSqSum = 0;
+float calRelaxBetaMax = 0;
+uint32_t calRelaxSamples = 0;
+uint32_t calRelaxRejected = 0;
+float calFocusBetaSum = 0;
+float calFocusBetaSqSum = 0;
+float calFocusBetaMax = 0;
+uint32_t calFocusSamples = 0;
+uint32_t calFocusRejected = 0;
 enum CalibrationPhase { CAL_RELAX, CAL_FOCUS, CAL_BLINK };
 CalibrationPhase calPhase = CAL_RELAX;
 
@@ -151,6 +181,10 @@ unsigned long segmentClipHigh = 0;
 unsigned long segmentSamples = 0;
 unsigned long lastBlinkActionMs = 0;
 unsigned long lastEogSpikeMs = 0;
+float qualityScoreEma = 75.0f;
+bool qualityScoreInitialized = false;
+enum SignalQualityStatus { QUALITY_POOR, QUALITY_FAIR, QUALITY_GOOD };
+SignalQualityStatus qualityStatus = QUALITY_FAIR;
 
 // ------------------- Runtime-tunable params -------------------
 float smoothingFactor = SMOOTHING_FACTOR;
@@ -276,76 +310,226 @@ void logEvent(const char *label) {
 void logSessionHeader() {
   Serial.println("----- session -----");
   Serial.print("fw="); Serial.println(FW_VERSION);
+  Serial.print("detection="); Serial.println(detectionEnabled ? "on" : "off");
   Serial.print("sample_rate="); Serial.println(SAMPLE_RATE);
   Serial.print("fft_size="); Serial.println(FFT_SIZE);
   Serial.print("beta_threshold="); Serial.println(betaThreshold);
+  Serial.print("beta_off_threshold="); Serial.println(betaThresholdOff);
   Serial.print("blink_lower="); Serial.println(blinkLowerThreshold);
   Serial.print("blink_upper="); Serial.println(blinkUpperThreshold);
   Serial.print("focus_debounce_ms="); Serial.println(focusDebounceMs);
+  Serial.print("focus_min_on_ms="); Serial.println(focusMinOnMs);
+  Serial.print("focus_votes_on/off="); Serial.print(focusOnVotesRequired); Serial.print("/"); Serial.println(focusOffVotesRequired);
   Serial.print("blink_debounce_ms="); Serial.println(blinkDebounceMs);
   Serial.print("double_window_ms="); Serial.println(doubleBlinkWindowMs);
   Serial.print("triple_window_ms="); Serial.println(tripleBlinkWindowMs);
   Serial.print("smoothing="); Serial.println(smoothingFactor);
+  Serial.print("focus_key="); Serial.println(focusKey);
+  Serial.print("double_key="); Serial.println(doubleBlinkKey);
+  Serial.print("triple_key="); Serial.println(tripleBlinkKey);
+  Serial.print("focus_mode="); Serial.println(focusHoldMode ? "hold" : "tap");
   Serial.println("-------------------");
 }
 
-void setFocusState(bool on) {
-  // Tap-style focus (default): single press per focus entry.
-  if (on && !focusKeyPressed) {
-    focusKeyPressed = true;
-    Keyboard.press(KEY_FOCUS);
-    delay(FOCUS_TAP_DELAY_MS);
-    Keyboard.release(KEY_FOCUS);
-    digitalWrite(LED_PIN, HIGH);
-    Serial.print("Focus - ");
-    Serial.print(KEY_FOCUS);
-    Serial.println(" pressed");
-    logEvent("focus_on");
-  } else if (!on && focusKeyPressed) {
-    focusKeyPressed = false;
-    digitalWrite(LED_PIN, LOW);
-    logEvent("focus_off");
+String normalizeKeyToken(String token) {
+  token.trim();
+  token.toLowerCase();
+  if (token == "spacebar") return "space";
+  if (token == "esc") return "escape";
+  if (token == "del") return "delete";
+  if (token == "back") return "backspace";
+  if (token == "fwd" || token == "forward_del") return "forwarddelete";
+  return token;
+}
+
+String normalizeModifierList(String mods) {
+  mods.trim();
+  mods.toLowerCase();
+  mods.replace(" ", "");
+  return mods;
+}
+
+bool modifierTokenToCode(const String &token, uint8_t &codeOut) {
+  if (token == "cmd" || token == "command" || token == "meta" || token == "win") {
+    codeOut = KEY_LEFT_GUI;
+    return true;
+  }
+  if (token == "ctrl" || token == "control") {
+    codeOut = KEY_LEFT_CTRL;
+    return true;
+  }
+  if (token == "opt" || token == "option" || token == "alt") {
+    codeOut = KEY_LEFT_ALT;
+    return true;
+  }
+  if (token == "shift") {
+    codeOut = KEY_LEFT_SHIFT;
+    return true;
+  }
+  return false;
+}
+
+void applyModifiers(const String &mods, bool press) {
+  if (mods.length() == 0) return;
+  int start = 0;
+  while (start < (int)mods.length()) {
+    int plus = mods.indexOf('+', start);
+    String token = (plus < 0) ? mods.substring(start) : mods.substring(start, plus);
+    token.trim();
+    uint8_t code = 0;
+    if (modifierTokenToCode(token, code)) {
+      if (press) Keyboard.press(code);
+      else Keyboard.release(code);
+    }
+    if (plus < 0) break;
+    start = plus + 1;
+  }
+}
+
+bool keyTokenToCode(const String &token, uint8_t &codeOut) {
+  if (token.length() == 1) {
+    codeOut = (uint8_t) token[0];
+    return true;
   }
 
-  // Hold-style focus (alternative). Uncomment to restore press+release behavior.
-  /*
+  if (token == "space") { codeOut = ' '; return true; }
+  if (token == "tab") { codeOut = KEY_TAB; return true; }
+  if (token == "return" || token == "enter") { codeOut = KEY_RETURN; return true; }
+  if (token == "escape") { codeOut = KEY_ESC; return true; }
+  if (token == "delete" || token == "backspace") { codeOut = KEY_BACKSPACE; return true; }
+  if (token == "forwarddelete") { codeOut = KEY_DELETE; return true; }
+  if (token == "up") { codeOut = KEY_UP_ARROW; return true; }
+  if (token == "down") { codeOut = KEY_DOWN_ARROW; return true; }
+  if (token == "left") { codeOut = KEY_LEFT_ARROW; return true; }
+  if (token == "right") { codeOut = KEY_RIGHT_ARROW; return true; }
+  if (token == "f1") { codeOut = KEY_F1; return true; }
+  if (token == "f2") { codeOut = KEY_F2; return true; }
+  if (token == "f3") { codeOut = KEY_F3; return true; }
+  if (token == "f4") { codeOut = KEY_F4; return true; }
+  if (token == "f5") { codeOut = KEY_F5; return true; }
+  if (token == "f6") { codeOut = KEY_F6; return true; }
+  if (token == "f7") { codeOut = KEY_F7; return true; }
+  if (token == "f8") { codeOut = KEY_F8; return true; }
+  if (token == "f9") { codeOut = KEY_F9; return true; }
+  if (token == "f10") { codeOut = KEY_F10; return true; }
+  if (token == "f11") { codeOut = KEY_F11; return true; }
+  if (token == "f12") { codeOut = KEY_F12; return true; }
+
+  return false;
+}
+
+bool pressKeyToken(const String &token) {
+  uint8_t code = 0;
+  if (!keyTokenToCode(token, code)) return false;
+  Keyboard.press(code);
+  return true;
+}
+
+bool releaseKeyToken(const String &token) {
+  uint8_t code = 0;
+  if (!keyTokenToCode(token, code)) return false;
+  Keyboard.release(code);
+  return true;
+}
+
+bool tapKeyToken(const String &token, const String &mods, unsigned long holdMs) {
+  applyModifiers(mods, true);
+  if (mods.length() > 0) delay(12);
+  if (!pressKeyToken(token)) {
+    applyModifiers(mods, false);
+    return false;
+  }
+  delay(holdMs);
+  bool ok = releaseKeyToken(token);
+  if (mods.length() > 0) delay(8);
+  applyModifiers(mods, false);
+  // guard delay to avoid overlapping with subsequent gestures.
+  delay(4);
+  return ok;
+}
+
+void setFocusState(bool on) {
   if (on && !focusKeyPressed) {
+    if (focusUseText) {
+      focusKeyPressed = true;
+      if (focusText.length() > 0) Keyboard.print(focusText);
+      digitalWrite(LED_PIN, HIGH);
+      Serial.println("Focus - text emitted");
+      logEvent("focus_on");
+      return;
+    }
+
     focusKeyPressed = true;
-    Keyboard.press(KEY_FOCUS);
+    applyModifiers(focusMods, true);
+    if (!pressKeyToken(focusKey)) {
+      focusKeyPressed = false;
+      applyModifiers(focusMods, false);
+      Serial.print("[warn] invalid focus_key: ");
+      Serial.println(focusKey);
+      return;
+    }
+    if (!focusHoldMode) {
+      releaseKeyToken(focusKey);
+      applyModifiers(focusMods, false);
+    }
     digitalWrite(LED_PIN, HIGH);
     Serial.print("Focus - ");
-    Serial.print(KEY_FOCUS);
+    Serial.print(focusKey);
     Serial.println(" pressed");
+    focusStateChangedMs = millis();
     logEvent("focus_on");
   } else if (!on && focusKeyPressed) {
     focusKeyPressed = false;
-    Keyboard.release(KEY_FOCUS);
+    if (focusUseText) {
+      digitalWrite(LED_PIN, LOW);
+      logEvent("focus_off");
+      return;
+    }
+    if (focusHoldMode) {
+      releaseKeyToken(focusKey);
+      applyModifiers(focusMods, false);
+      Serial.print(focusKey);
+      Serial.println(" released");
+    }
     digitalWrite(LED_PIN, LOW);
-    Serial.print(KEY_FOCUS);
-    Serial.println(" released");
+    focusStateChangedMs = millis();
+    focusBlockedUntilMs = focusStateChangedMs + focusDebounceMs;
     logEvent("focus_off");
   }
-  */
 }
 
 void triggerDoubleBlinkAction() {
-  Serial.print("Double Blink - ");
-  Serial.print(KEY_DOUBLE_BLINK);
-  Serial.println(" pressed");
-  Keyboard.press(KEY_DOUBLE_BLINK);
-  delay(50);
-  Keyboard.release(KEY_DOUBLE_BLINK);
+  if (doubleUseText) {
+    Serial.println("Double Blink - text emitted");
+    if (doubleBlinkText.length() > 0) Keyboard.print(doubleBlinkText);
+  } else {
+    Serial.print("Double Blink - ");
+    Serial.print(doubleBlinkKey);
+    Serial.println(" pressed");
+    if (!tapKeyToken(doubleBlinkKey, doubleBlinkMods, 50)) {
+      Serial.print("[warn] invalid double_key: ");
+      Serial.println(doubleBlinkKey);
+      return;
+    }
+  }
   lastBlinkActionMs = millis();
   logEvent("double_blink");
 }
 
 void triggerTripleBlinkAction() {
-  Serial.print("Triple Blink - ");
-  Serial.print(KEY_TRIPLE_BLINK);
-  Serial.println(" pressed");
-  Keyboard.press(KEY_TRIPLE_BLINK);
-  delay(50);
-  Keyboard.release(KEY_TRIPLE_BLINK);
+  if (tripleUseText) {
+    Serial.println("Triple Blink - text emitted");
+    if (tripleBlinkText.length() > 0) Keyboard.print(tripleBlinkText);
+  } else {
+    Serial.print("Triple Blink - ");
+    Serial.print(tripleBlinkKey);
+    Serial.println(" pressed");
+    if (!tapKeyToken(tripleBlinkKey, tripleBlinkMods, 50)) {
+      Serial.print("[warn] invalid triple_key: ");
+      Serial.println(tripleBlinkKey);
+      return;
+    }
+  }
   lastBlinkActionMs = millis();
   logEvent("triple_blink");
 }
@@ -379,7 +563,48 @@ void printDebugHelp() {
   Serial.println("  v = toggle CSV logging");
   Serial.println("  k = toggle blink->focus cooldown");
   Serial.println("  set <key>=<value> (beta, blink_low, blink_high, focus_debounce, blink_debounce, double_window, triple_window, smoothing)");
+  Serial.println("    optional focus tuning: beta_off, focus_min_on, focus_on_votes, focus_off_votes");
+  Serial.println("  set focus_key=<key_name> | set double_key=<key_name> | set triple_key=<key_name>");
+  Serial.println("  set focus_mods=<mods> | set double_mods=<mods> | set triple_mods=<mods>");
+  Serial.println("    mods examples: cmd, ctrl, opt, shift, cmd+shift");
+  Serial.println("  set focus_output=key|text | set double_output=key|text | set triple_output=key|text");
+  Serial.println("  set focus_text=<text> | set double_text=<text> | set triple_text=<text>");
+  Serial.println("    key_name examples: w, space, tab, return, escape, left, right, up, down, f1..f12");
+  Serial.println("  set focus_mode=tap|hold");
+  Serial.println("  enable on|off");
+  Serial.println("  trigger focus|double|triple");
+  Serial.println("  get config");
   Serial.println("  h/? = help");
+}
+
+float calibrationStdDev(float sum, float sqSum, uint32_t n) {
+  if (n < 2) return 0;
+  float mean = sum / n;
+  float variance = (sqSum / n) - (mean * mean);
+  if (variance < 0) variance = 0;
+  return sqrtf(variance);
+}
+
+bool shouldAcceptCalibrationBeta(float beta, float sum, float sqSum, uint32_t n) {
+  if (n < 40) return true; // Warm-up period before outlier rejection.
+  float mean = sum / n;
+  float std = calibrationStdDev(sum, sqSum, n);
+  float upperBound = mean + (fmax(std, 0.10f) * 3.5f);
+  return beta <= upperBound;
+}
+
+SignalQualityStatus updateQualityStatus(float smoothedScore, SignalQualityStatus previous) {
+  if (previous == QUALITY_GOOD) {
+    if (smoothedScore < 74.0f) return QUALITY_FAIR;
+    return QUALITY_GOOD;
+  }
+  if (previous == QUALITY_POOR) {
+    if (smoothedScore > 56.0f) return QUALITY_FAIR;
+    return QUALITY_POOR;
+  }
+  if (smoothedScore >= 84.0f) return QUALITY_GOOD;
+  if (smoothedScore <= 48.0f) return QUALITY_POOR;
+  return QUALITY_FAIR;
 }
 
 void startCalibration() {
@@ -388,6 +613,16 @@ void startCalibration() {
   calPhaseStartMs = millis();
   calMaxBeta = 0;
   calMaxEnvelope = 0;
+  calRelaxBetaSum = 0;
+  calRelaxBetaSqSum = 0;
+  calRelaxBetaMax = 0;
+  calRelaxSamples = 0;
+  calRelaxRejected = 0;
+  calFocusBetaSum = 0;
+  calFocusBetaSqSum = 0;
+  calFocusBetaMax = 0;
+  calFocusSamples = 0;
+  calFocusRejected = 0;
   Serial.println("[cal] begin");
   Serial.print("[cal] relax for ");
   Serial.print(CAL_RELAX_SEC);
@@ -399,6 +634,17 @@ void updateCalibration() {
   if (!calibrationActive) return;
 
   if (calPhase == CAL_RELAX) {
+    // Ignore obvious eye-movement artifacts while estimating relax baseline.
+    if (eogEnvelope < (blinkLowerThreshold * 0.6f) &&
+        shouldAcceptCalibrationBeta(betaPercent, calRelaxBetaSum, calRelaxBetaSqSum, calRelaxSamples)) {
+      calRelaxBetaSum += betaPercent;
+      calRelaxBetaSqSum += (betaPercent * betaPercent);
+      if (betaPercent > calRelaxBetaMax) calRelaxBetaMax = betaPercent;
+      calRelaxSamples++;
+    } else {
+      calRelaxRejected++;
+    }
+
     if (millis() - calPhaseStartMs >= (CAL_RELAX_SEC * 1000UL)) {
       calPhase = CAL_FOCUS;
       calPhaseStartMs = millis();
@@ -408,6 +654,17 @@ void updateCalibration() {
       logEvent("cal_focus");
     }
   } else if (calPhase == CAL_FOCUS) {
+    // Ignore eye/muscle spikes so focus target is based on stable EEG windows.
+    if (eogEnvelope < (blinkLowerThreshold * 0.6f) &&
+        shouldAcceptCalibrationBeta(betaPercent, calFocusBetaSum, calFocusBetaSqSum, calFocusSamples)) {
+      calFocusBetaSum += betaPercent;
+      calFocusBetaSqSum += (betaPercent * betaPercent);
+      if (betaPercent > calFocusBetaMax) calFocusBetaMax = betaPercent;
+      calFocusSamples++;
+    } else {
+      calFocusRejected++;
+    }
+
     if (betaPercent > calMaxBeta) calMaxBeta = betaPercent;
     if (millis() - calPhaseStartMs >= (CAL_FOCUS_SEC * 1000UL)) {
       calPhase = CAL_BLINK;
@@ -421,19 +678,59 @@ void updateCalibration() {
     if (eogEnvelope > calMaxEnvelope) calMaxEnvelope = eogEnvelope;
     if (millis() - calPhaseStartMs >= (CAL_BLINK_SEC * 1000UL)) {
       calibrationActive = false;
+      float relaxMean = calRelaxSamples > 0 ? (calRelaxBetaSum / calRelaxSamples) : 0;
+      float focusMean = calFocusSamples > 0 ? (calFocusBetaSum / calFocusSamples) : calMaxBeta;
+      float relaxStd = calibrationStdDev(calRelaxBetaSum, calRelaxBetaSqSum, calRelaxSamples);
+      float focusStd = calibrationStdDev(calFocusBetaSum, calFocusBetaSqSum, calFocusSamples);
+      float separation = focusMean - relaxMean;
       Serial.println("[cal] complete");
+      Serial.print("[cal] relax_samples="); Serial.println(calRelaxSamples);
+      Serial.print("[cal] focus_samples="); Serial.println(calFocusSamples);
+      Serial.print("[cal] rejected_relax="); Serial.println(calRelaxRejected);
+      Serial.print("[cal] rejected_focus="); Serial.println(calFocusRejected);
+      Serial.print("[cal] relax_beta_mean="); Serial.println(relaxMean);
+      Serial.print("[cal] relax_beta_std="); Serial.println(relaxStd);
+      Serial.print("[cal] relax_beta_max="); Serial.println(calRelaxBetaMax);
+      Serial.print("[cal] focus_beta_mean="); Serial.println(focusMean);
+      Serial.print("[cal] focus_beta_std="); Serial.println(focusStd);
+      Serial.print("[cal] focus_beta_max="); Serial.println(calFocusBetaMax);
       Serial.print("[cal] max_beta="); Serial.println(calMaxBeta);
       Serial.print("[cal] max_envelope="); Serial.println(calMaxEnvelope);
-      float suggestedBeta = calMaxBeta * 0.5f;
+
+      float betaFromSeparation = relaxMean + (separation * 0.55f);
+      float betaFromRelaxNoise = relaxMean + fmax(relaxStd * 1.2f, 0.10f);
+      float suggestedBeta = fmax(betaFromSeparation, betaFromRelaxNoise);
+      float minAllowed = fmax(relaxMean + 0.08f, 0.30f);
+      float maxAllowed = (focusMean > 0) ? (focusMean - fmax(focusStd * 0.35f, 0.05f)) : suggestedBeta;
+      if (maxAllowed < minAllowed) maxAllowed = minAllowed + 0.05f;
+      if (suggestedBeta < minAllowed) suggestedBeta = minAllowed;
+      if (suggestedBeta > maxAllowed) suggestedBeta = maxAllowed;
+      if (suggestedBeta > 6.0f) {
+        suggestedBeta = 6.0f;
+        Serial.println("[cal] warning: threshold capped to 6.0 to suppress artifact-driven overflow");
+      }
+      bool poorSeparation = (
+        calRelaxSamples < 80 ||
+        calFocusSamples < 80 ||
+        separation <= fmax(relaxStd * 1.5f, 0.18f)
+      );
+      if (poorSeparation) {
+        Serial.println("[cal] warning: poor focus/relax separation; check electrode contact and rerun calibration");
+      }
       float suggestedBlinkLow = calMaxEnvelope * 0.8f;
       float suggestedBlinkHigh = calMaxEnvelope * 1.1f;
+      Serial.print("[cal] separation="); Serial.println(separation);
       Serial.print("[cal] suggested_beta_threshold~"); Serial.println(suggestedBeta);
       Serial.print("[cal] suggested_blink_lower~"); Serial.println(suggestedBlinkLow);
       Serial.print("[cal] suggested_blink_upper~"); Serial.println(suggestedBlinkHigh);
       betaThreshold = suggestedBeta;
+      betaThresholdOff = fmax(suggestedBeta * 0.82f, 0.25f);
       blinkLowerThreshold = suggestedBlinkLow;
       blinkUpperThreshold = suggestedBlinkHigh;
       Serial.println("[cal] applied suggested thresholds");
+      Serial.print("[cal] suggested_beta_off~"); Serial.println(betaThresholdOff);
+      Serial.print("[cal] quality=");
+      Serial.println(poorSeparation ? "poor" : "good");
       logEvent("cal_done");
     }
   }
@@ -456,6 +753,67 @@ void logCsvRow() {
   Serial.println(segmentClipHigh);
 }
 
+void printConfig() {
+  Serial.print("[config] detection="); Serial.println(detectionEnabled ? "on" : "off");
+  Serial.print("[config] beta="); Serial.println(betaThreshold);
+  Serial.print("[config] beta_off="); Serial.println(betaThresholdOff);
+  Serial.print("[config] blink_low="); Serial.println(blinkLowerThreshold);
+  Serial.print("[config] blink_high="); Serial.println(blinkUpperThreshold);
+  Serial.print("[config] focus_debounce="); Serial.println(focusDebounceMs);
+  Serial.print("[config] focus_min_on="); Serial.println(focusMinOnMs);
+  Serial.print("[config] focus_on_votes="); Serial.println(focusOnVotesRequired);
+  Serial.print("[config] focus_off_votes="); Serial.println(focusOffVotesRequired);
+  Serial.print("[config] blink_debounce="); Serial.println(blinkDebounceMs);
+  Serial.print("[config] double_window="); Serial.println(doubleBlinkWindowMs);
+  Serial.print("[config] triple_window="); Serial.println(tripleBlinkWindowMs);
+  Serial.print("[config] smoothing="); Serial.println(smoothingFactor);
+  Serial.print("[config] focus_key="); Serial.println(focusKey);
+  Serial.print("[config] double_key="); Serial.println(doubleBlinkKey);
+  Serial.print("[config] triple_key="); Serial.println(tripleBlinkKey);
+  Serial.print("[config] focus_mods="); Serial.println(focusMods);
+  Serial.print("[config] double_mods="); Serial.println(doubleBlinkMods);
+  Serial.print("[config] triple_mods="); Serial.println(tripleBlinkMods);
+  Serial.print("[config] focus_output="); Serial.println(focusUseText ? "text" : "key");
+  Serial.print("[config] double_output="); Serial.println(doubleUseText ? "text" : "key");
+  Serial.print("[config] triple_output="); Serial.println(tripleUseText ? "text" : "key");
+  Serial.print("[config] focus_text="); Serial.println(focusText);
+  Serial.print("[config] double_text="); Serial.println(doubleBlinkText);
+  Serial.print("[config] triple_text="); Serial.println(tripleBlinkText);
+  Serial.print("[config] telemetry="); Serial.println(debugTelemetry ? "on" : "off");
+  Serial.print("[config] focus_mode="); Serial.println(focusHoldMode ? "hold" : "tap");
+}
+
+void triggerFocusAction() {
+  if (focusUseText) {
+    if (focusText.length() > 0) Keyboard.print(focusText);
+    Serial.println("Focus - text emitted");
+  } else {
+    if (!tapKeyToken(focusKey, focusMods, FOCUS_TAP_DELAY_MS)) {
+      Serial.print("[warn] invalid focus_key: ");
+      Serial.println(focusKey);
+      return;
+    }
+    Serial.print("Focus - ");
+    Serial.print(focusKey);
+    Serial.println(" pressed");
+  }
+  logEvent("focus_trigger");
+}
+
+void resetDetectionTransientState() {
+  blinkCount = 0;
+  firstBlinkTime = 0;
+  secondBlinkTime = 0;
+  lastBlinkTime = millis();
+  lastFocusTime = millis();
+  focusOnVotes = 0;
+  focusOffVotes = 0;
+  focusStateChangedMs = millis();
+  focusBlockedUntilMs = focusStateChangedMs + focusDebounceMs;
+  debugForceFocus = false;
+  setFocusState(false);
+}
+
 void applySetCommand(const String &line) {
   String trimmed = line;
   trimmed.trim();
@@ -470,25 +828,95 @@ void applySetCommand(const String &line) {
   valueStr.trim();
   if (key.length() == 0 || valueStr.length() == 0) return;
 
-  float value = valueStr.toFloat();
   bool updated = true;
 
   if (key == "beta") {
-    betaThreshold = value;
+    betaThreshold = valueStr.toFloat();
+  } else if (key == "beta_off") {
+    betaThresholdOff = valueStr.toFloat();
   } else if (key == "blink_low") {
-    blinkLowerThreshold = value;
+    blinkLowerThreshold = valueStr.toFloat();
   } else if (key == "blink_high") {
-    blinkUpperThreshold = value;
+    blinkUpperThreshold = valueStr.toFloat();
   } else if (key == "focus_debounce") {
-    focusDebounceMs = (unsigned long) value;
+    focusDebounceMs = (unsigned long) valueStr.toFloat();
+  } else if (key == "focus_min_on") {
+    focusMinOnMs = (unsigned long) valueStr.toFloat();
+  } else if (key == "focus_on_votes") {
+    int v = valueStr.toInt();
+    if (v >= 1 && v <= 8) focusOnVotesRequired = (uint8_t)v;
+    else updated = false;
+  } else if (key == "focus_off_votes") {
+    int v = valueStr.toInt();
+    if (v >= 1 && v <= 8) focusOffVotesRequired = (uint8_t)v;
+    else updated = false;
   } else if (key == "blink_debounce") {
-    blinkDebounceMs = (unsigned long) value;
+    blinkDebounceMs = (unsigned long) valueStr.toFloat();
   } else if (key == "double_window") {
-    doubleBlinkWindowMs = (unsigned long) value;
+    doubleBlinkWindowMs = (unsigned long) valueStr.toFloat();
   } else if (key == "triple_window") {
-    tripleBlinkWindowMs = (unsigned long) value;
+    tripleBlinkWindowMs = (unsigned long) valueStr.toFloat();
   } else if (key == "smoothing") {
-    smoothingFactor = value;
+    smoothingFactor = valueStr.toFloat();
+  } else if (key == "telemetry") {
+    String v = valueStr;
+    v.toLowerCase();
+    if (v == "on" || v == "1" || v == "true") debugTelemetry = true;
+    else if (v == "off" || v == "0" || v == "false") debugTelemetry = false;
+    else updated = false;
+  } else if (key == "focus_key") {
+    String normalized = normalizeKeyToken(valueStr);
+    uint8_t code = 0;
+    if (keyTokenToCode(normalized, code)) focusKey = normalized;
+    else updated = false;
+  } else if (key == "double_key") {
+    String normalized = normalizeKeyToken(valueStr);
+    uint8_t code = 0;
+    if (keyTokenToCode(normalized, code)) doubleBlinkKey = normalized;
+    else updated = false;
+  } else if (key == "triple_key") {
+    String normalized = normalizeKeyToken(valueStr);
+    uint8_t code = 0;
+    if (keyTokenToCode(normalized, code)) tripleBlinkKey = normalized;
+    else updated = false;
+  } else if (key == "focus_mods") {
+    focusMods = normalizeModifierList(valueStr);
+  } else if (key == "double_mods") {
+    doubleBlinkMods = normalizeModifierList(valueStr);
+  } else if (key == "triple_mods") {
+    tripleBlinkMods = normalizeModifierList(valueStr);
+  } else if (key == "focus_output") {
+    String v = valueStr;
+    v.toLowerCase();
+    if (v == "text") focusUseText = true;
+    else if (v == "key") focusUseText = false;
+    else updated = false;
+  } else if (key == "double_output") {
+    String v = valueStr;
+    v.toLowerCase();
+    if (v == "text") doubleUseText = true;
+    else if (v == "key") doubleUseText = false;
+    else updated = false;
+  } else if (key == "triple_output") {
+    String v = valueStr;
+    v.toLowerCase();
+    if (v == "text") tripleUseText = true;
+    else if (v == "key") tripleUseText = false;
+    else updated = false;
+  } else if (key == "focus_text") {
+    focusText = valueStr;
+  } else if (key == "double_text") {
+    doubleBlinkText = valueStr;
+  } else if (key == "triple_text") {
+    tripleBlinkText = valueStr;
+  } else if (key == "focus_mode") {
+    if (valueStr == "hold") {
+      focusHoldMode = true;
+    } else if (valueStr == "tap") {
+      focusHoldMode = false;
+    } else {
+      updated = false;
+    }
   } else {
     updated = false;
   }
@@ -504,64 +932,127 @@ void applySetCommand(const String &line) {
   }
 }
 
+void applyLineCommand(const String &line) {
+  String trimmed = line;
+  trimmed.trim();
+  if (trimmed.length() == 0) return;
+
+  if (trimmed == "f") {
+    debugForceFocus = !debugForceFocus;
+    Serial.print("Forced focus: ");
+    Serial.println(debugForceFocus ? "ON" : "OFF");
+    logEvent(debugForceFocus ? "force_focus_on" : "force_focus_off");
+    return;
+  }
+  if (trimmed == "x") {
+    debugForceFocus = false;
+    setFocusState(false);
+    Serial.println("Forced focus: OFF");
+    logEvent("force_focus_off");
+    return;
+  }
+  if (trimmed == "d") {
+    triggerDoubleBlinkAction();
+    return;
+  }
+  if (trimmed == "t") {
+    triggerTripleBlinkAction();
+    return;
+  }
+  if (trimmed == "c") {
+    startCalibration();
+    return;
+  }
+  if (trimmed == "s") {
+    printSnapshot();
+    return;
+  }
+  if (trimmed == "l") {
+    debugTelemetry = !debugTelemetry;
+    Serial.print("Telemetry: ");
+    Serial.println(debugTelemetry ? "ON" : "OFF");
+    return;
+  }
+  if (trimmed == "e") {
+    debugEventLog = !debugEventLog;
+    Serial.print("Event log: ");
+    Serial.println(debugEventLog ? "ON" : "OFF");
+    return;
+  }
+  if (trimmed == "v") {
+    debugCsvLog = !debugCsvLog;
+    Serial.print("CSV log: ");
+    Serial.println(debugCsvLog ? "ON" : "OFF");
+    if (debugCsvLog) logCsvHeader();
+    return;
+  }
+  if (trimmed == "k") {
+    debugBlinkCooldown = !debugBlinkCooldown;
+    Serial.print("Blink cooldown: ");
+    Serial.println(debugBlinkCooldown ? "ON" : "OFF");
+    return;
+  }
+  if (trimmed == "h" || trimmed == "?") {
+    printDebugHelp();
+    return;
+  }
+
+  if (trimmed.startsWith("set ")) {
+    applySetCommand(trimmed);
+    return;
+  }
+
+  if (trimmed.startsWith("enable ")) {
+    String valueStr = trimmed.substring(7);
+    valueStr.trim();
+    if (valueStr == "on") {
+      detectionEnabled = true;
+      resetDetectionTransientState();
+      Serial.println("[enable] on");
+    } else if (valueStr == "off") {
+      detectionEnabled = false;
+      resetDetectionTransientState();
+      Serial.println("[enable] off");
+    } else {
+      Serial.println("[enable] usage: enable on|off");
+    }
+    return;
+  }
+
+  if (trimmed == "get config") {
+    printConfig();
+    return;
+  }
+
+  if (trimmed.startsWith("trigger ")) {
+    String valueStr = trimmed.substring(8);
+    valueStr.trim();
+    if (valueStr == "focus") {
+      triggerFocusAction();
+    } else if (valueStr == "double") {
+      triggerDoubleBlinkAction();
+    } else if (valueStr == "triple") {
+      triggerTripleBlinkAction();
+    } else {
+      Serial.println("[trigger] usage: trigger focus|double|triple");
+    }
+    return;
+  }
+}
+
 void handleSerialDebug() {
   static String lineBuffer = "";
   while (Serial.available() > 0) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
       if (lineBuffer.length() > 0) {
-        applySetCommand(lineBuffer);
+        applyLineCommand(lineBuffer);
         lineBuffer = "";
       }
       continue;
     }
-    if (c == 's' && Serial.available() > 0 && Serial.peek() == 'e') {
+    if (lineBuffer.length() < 120) {
       lineBuffer += c;
-      continue;
-    }
-    if (lineBuffer.length() > 0 || (c != 'f' && c != 'x' && c != 'd' && c != 't' && c != 'c' && c != 's' && c != 'l' && c != 'e' && c != 'v' && c != 'k' && c != 'h' && c != '?')) {
-      if (lineBuffer.length() < 80) {
-        lineBuffer += c;
-      }
-      continue;
-    }
-    if (c == 'f') {
-      debugForceFocus = !debugForceFocus;
-      Serial.print("Forced focus: ");
-      Serial.println(debugForceFocus ? "ON" : "OFF");
-      logEvent(debugForceFocus ? "force_focus_on" : "force_focus_off");
-    } else if (c == 'x') {
-      debugForceFocus = false;
-      setFocusState(false);
-      Serial.println("Forced focus: OFF");
-      logEvent("force_focus_off");
-    } else if (c == 'd') {
-      triggerDoubleBlinkAction();
-    } else if (c == 't') {
-      triggerTripleBlinkAction();
-    } else if (c == 'c') {
-      startCalibration();
-    } else if (c == 's') {
-      printSnapshot();
-    } else if (c == 'l') {
-      debugTelemetry = !debugTelemetry;
-      Serial.print("Telemetry: ");
-      Serial.println(debugTelemetry ? "ON" : "OFF");
-    } else if (c == 'e') {
-      debugEventLog = !debugEventLog;
-      Serial.print("Event log: ");
-      Serial.println(debugEventLog ? "ON" : "OFF");
-    } else if (c == 'v') {
-      debugCsvLog = !debugCsvLog;
-      Serial.print("CSV log: ");
-      Serial.println(debugCsvLog ? "ON" : "OFF");
-      if (debugCsvLog) logCsvHeader();
-    } else if (c == 'k') {
-      debugBlinkCooldown = !debugBlinkCooldown;
-      Serial.print("Blink cooldown: ");
-      Serial.println(debugBlinkCooldown ? "ON" : "OFF");
-    } else if (c == 'h' || c == '?') {
-      printDebugHelp();
     }
   }
 }
@@ -692,6 +1183,34 @@ void loop() {
         Serial.print(eogAvg); Serial.print("/");
         Serial.print(eogMin); Serial.print("/");
         Serial.println(eogMax);
+
+        float clipPct = segmentSamples > 0 ? (100.0f * float(segmentClipLow + segmentClipHigh) / float(segmentSamples)) : 0.0f;
+        float eegSpan = eegMax - eegMin;
+        float eogSpan = eogMax - eogMin;
+        int qualityScoreRaw = 100;
+        if (clipPct > 0.5f) qualityScoreRaw -= 35;
+        if (clipPct > 2.0f) qualityScoreRaw -= 25;
+        if (eegSpan > 3.0f) qualityScoreRaw -= 20;
+        if (eegSpan < 0.15f) qualityScoreRaw -= 20;
+        if (eogSpan > 70.0f) qualityScoreRaw -= 20;
+        if (eogSpan < 3.0f) qualityScoreRaw -= 20;
+        if (qualityScoreRaw < 0) qualityScoreRaw = 0;
+
+        if (!qualityScoreInitialized) {
+          qualityScoreEma = qualityScoreRaw;
+          qualityScoreInitialized = true;
+        } else {
+          qualityScoreEma = (QUALITY_EMA_ALPHA * qualityScoreRaw) + ((1.0f - QUALITY_EMA_ALPHA) * qualityScoreEma);
+        }
+        qualityStatus = updateQualityStatus(qualityScoreEma, qualityStatus);
+        int qualityScore = int(qualityScoreEma + 0.5f);
+        const char *qualityStatusStr = qualityStatus == QUALITY_GOOD ? "good" : (qualityStatus == QUALITY_FAIR ? "fair" : "poor");
+
+        Serial.print("[quality] score="); Serial.print(qualityScore);
+        Serial.print(" clip_pct="); Serial.print(clipPct);
+        Serial.print(" eeg_span="); Serial.print(eegSpan);
+        Serial.print(" eog_span="); Serial.print(eogSpan);
+        Serial.print(" status="); Serial.println(qualityStatusStr);
       }
       if (debugCsvLog) logCsvRow();
     }
@@ -704,25 +1223,63 @@ void loop() {
   }
 
   // ---- Focus detection ----
-  if (calibrationActive) {
+  if (!detectionEnabled) {
+    focusOnVotes = 0;
+    focusOffVotes = 0;
+    setFocusState(false);
+  } else if (calibrationActive) {
     // Suppress outputs during calibration to avoid contaminating data.
   } else if (debugForceFocus) {
+    focusOnVotes = 0;
+    focusOffVotes = 0;
     setFocusState(true);
   } else {
     if (debugBlinkCooldown && (nowMs - lastBlinkActionMs) < BLINK_COOLDOWN_MS) {
-      setFocusState(false);
-    } else if (betaPercent > betaThreshold) {
-      if (!focusKeyPressed && (nowMs - lastFocusTime) >= focusDebounceMs) {
-        lastFocusTime = nowMs;
-        setFocusState(true);
+      focusOnVotes = 0;
+      if (focusKeyPressed) {
+        bool holdElapsed = (nowMs - focusStateChangedMs) >= focusMinOnMs;
+        if (holdElapsed) {
+          focusOffVotes = focusOffVotes + 1;
+          if (focusOffVotes >= focusOffVotesRequired) {
+            focusOffVotes = 0;
+            setFocusState(false);
+          }
+        }
+      } else {
+        focusOffVotes = 0;
       }
     } else {
-      setFocusState(false);
+      if (!focusKeyPressed) {
+        focusOffVotes = 0;
+        bool canEnter = nowMs >= focusBlockedUntilMs;
+        if (canEnter && betaPercent >= betaThreshold) {
+          focusOnVotes = focusOnVotes + 1;
+          if (focusOnVotes >= focusOnVotesRequired) {
+            focusOnVotes = 0;
+            lastFocusTime = nowMs;
+            setFocusState(true);
+          }
+        } else {
+          focusOnVotes = 0;
+        }
+      } else {
+        focusOnVotes = 0;
+        bool holdElapsed = (nowMs - focusStateChangedMs) >= focusMinOnMs;
+        if (holdElapsed && betaPercent <= betaThresholdOff) {
+          focusOffVotes = focusOffVotes + 1;
+          if (focusOffVotes >= focusOffVotesRequired) {
+            focusOffVotes = 0;
+            setFocusState(false);
+          }
+        } else {
+          focusOffVotes = 0;
+        }
+      }
     }
   }
 
   // ---- Blink detection ----
-  if (!calibrationActive &&
+  if (detectionEnabled && !calibrationActive &&
       eogEnvelope > blinkLowerThreshold &&
       eogEnvelope < blinkUpperThreshold &&
       (nowMs - lastBlinkTime) >= blinkDebounceMs) {
@@ -744,7 +1301,7 @@ void loop() {
     }
   }
 
-  if (!calibrationActive &&
+  if (detectionEnabled && !calibrationActive &&
       blinkCount == 2 && (nowMs - secondBlinkTime) > tripleBlinkWindowMs) {
     triggerDoubleBlinkAction();
     blinkCount = 0;
@@ -754,7 +1311,7 @@ void loop() {
     blinkCount = 0;
   }
 
-  if (eogEnvelope >= blinkUpperThreshold &&
+  if (detectionEnabled && eogEnvelope >= blinkUpperThreshold &&
       (nowMs - lastEogSpikeMs) >= EOG_SPIKE_LOG_DEBOUNCE_MS) {
     lastEogSpikeMs = nowMs;
     if (debugEventLog) {
